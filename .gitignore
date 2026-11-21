@@ -3,3 +3,5 @@ custom_components/vivohomebridge/py_vhome/__pycache__
 custom_components/vivohomebridge/py_vhome/mock
 custom_components/vivohomebridge/.vscode
 .idea
+__pycache__/
+.codebuddy/

@@ -316,7 +316,7 @@ class DeviceManager:
 
     def start_access_host_get_task(self, reason: str) -> None:
         """去重启动 host_list 拉取 task，已有活跃 task 时跳过"""
-        if self._bridge_entity is None:
+        if not self._integration_enable or self._bridge_entity is None:
             VLog.warning(_TAG, f"[start_access_host_get_task] bridge not ready, skip ({reason})")
             return
         if self._host_get_task is not None and not self._host_get_task.done():
@@ -686,15 +686,22 @@ class DeviceManager:
     async def uninstall(self):
         VLog.info(_TAG, "[uninstall] ...")
         self._integration_enable = False
+        self.cancel_bcode_task()
+        await self._un_register_listener()
+
+        host_get_task = self._host_get_task
+        self._host_get_task = None
+        if host_get_task is not None and not host_get_task.done():
+            host_get_task.cancel()
+            await asyncio.gather(host_get_task, return_exceptions=True)
+
+        await self._reconnector.stop_reconnect("uninstall")
         if (
             self.get_bridge_device_name() is not None
             and len(self.get_bridge_device_name()) > 0
         ):
             VLog.info(_TAG, "[async_disconnect]...")
             await self._vhome.async_disconnect(self.get_bridge_device_name())
-        self.cancel_bcode_task()
-        await self._un_register_listener()
-        await self._reconnector.stop_reconnect("uninstall")
 
     def get_device_list(self, config_entry: ConfigEntry) -> list[Any]:
         return config_entry.data.get(VIVO_HA_CONFIG_DATA_DEVICES_KEY, [])
@@ -747,6 +754,9 @@ class DeviceManager:
 
     async def _un_register_listener(self):
         try:
+            if self._cancel_listen_host_list is not None:
+                self._cancel_listen_host_list()
+                self._cancel_listen_host_list = None
             if (
                 self._cancel_ha_state_changed_listener_dict is not None
                 and len(self._cancel_ha_state_changed_listener_dict) > 0
@@ -1928,6 +1938,8 @@ class DeviceManager:
                 await self.get_bridge_entity().async_notify_device_offline(dn)
 
     async def _async_handle_reconnect_event(self, event) -> None:
+        if not self._integration_enable:
+            return
         VLog.info(_TAG, f"[_async_handle_reconnect_event] event {event}")
         # C 侧每次连接失败都会上报 state:1，若重连循环已在运行，
         # 这个事件只是当前尝试失败的结果，不是新的掉线，跳过避免反复

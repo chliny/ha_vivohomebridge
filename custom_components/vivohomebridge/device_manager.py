@@ -189,6 +189,7 @@ class DeviceManager:
         self._registered_device_mac_list = []
         self._bridge_entity = bridge_entity
         self._reconnector.hass = bridge_entity.hass
+        self._vhome.reopen()
         self._register_events_listener(bridge_entity.hass)
         VLog.info(_TAG, f"[set_bridge]：bridge has been set")
 
@@ -284,7 +285,7 @@ class DeviceManager:
         if isNeed_to_update_mdns is True:
             await self.get_local_server().sync_update_txt()
         else:
-            target_port: int = self.get_vhome().get_local_net_target_port()
+            target_port: int = await self.get_vhome().async_get_local_net_target_port()
             await self.get_local_server().sync_start(target_port)
 
         VLog.info(_TAG, f"[async_dm_service_start] done")
@@ -702,6 +703,7 @@ class DeviceManager:
         ):
             VLog.info(_TAG, "[async_disconnect]...")
             await self._vhome.async_disconnect(self.get_bridge_device_name())
+        self._vhome.close()
 
     def get_device_list(self, config_entry: ConfigEntry) -> list[Any]:
         return config_entry.data.get(VIVO_HA_CONFIG_DATA_DEVICES_KEY, [])

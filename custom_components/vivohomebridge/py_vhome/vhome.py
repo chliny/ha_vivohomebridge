@@ -8,9 +8,13 @@
 import asyncio
 import ctypes
 import os
+import pickle
 import platform
 import re
 import shlex
+import signal
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -139,69 +143,110 @@ def lib_name(base_name: str, libVersion: str)-> str:
     return build_library_filename(base_name, os_name, arch, libc, libVersion)
 
 
-libpath = (
-    os.path.dirname(os.path.abspath(__file__)) + "/" + lib_name("libvhome", LIBVERSION )
-)
-
-try:
-    vhome_lib = ctypes.CDLL(libpath)
-except OSError as e:
-    _LOGGER.error(f"Failed to load library: {e}")
-    raise Exception("Failed to load library: {}".format(e))
-
-"""void vhome_init(char *url)"""
-vhome_lib.vhome_init.restype = None
-vhome_lib.vhome_init.argtypes = [c_void_p]
-"""void vhome_deinit(void)"""
-vhome_lib.vhome_deinit.restype = None
-vhome_lib.vhome_deinit.argtypes = []
-"""void vhome_memory_free( void* pData )"""
-vhome_lib.vhome_memory_free.argtypes = [c_void_p]
-"""char* vhome_get_bind_code_by_mac( char* mac )"""
-vhome_lib.vhome_get_bind_code_by_mac.restype = POINTER(c_char)
-vhome_lib.vhome_get_bind_code_by_mac.argtypes = [c_char_p]
-"""char* vhome_bind( char* bcode, char* mac )"""
-vhome_lib.vhome_bind.restype = POINTER(c_char)
-vhome_lib.vhome_bind.argtypes = [c_char_p, c_char_p, c_char_p]
-"""char* vhome_access_host_get( char* dn )"""
-vhome_lib.vhome_access_host_get.restype = POINTER(c_char)
-vhome_lib.vhome_access_host_get.argtypes = [c_char_p]
-"""char* vhome_sub_devices_register( char* bcode,char* dn,char* mac,char* sub_devices )"""
-vhome_lib.vhome_sub_devices_register.restype = POINTER(c_char)
-vhome_lib.vhome_sub_devices_register.argtypes = [c_char_p, c_char_p, c_char_p, c_char_p]
-"""int vhome_data_upload( char* dn,char* data )"""
-vhome_lib.vhome_data_upload.restype = ctypes.c_int
-vhome_lib.vhome_data_upload.argtypes = [c_char_p, c_char_p]
-"""int vhome_connect( char* ip,int port,char*bcode,char* dn )"""
-vhome_lib.vhome_connect.restype = ctypes.c_int
-vhome_lib.vhome_connect.argtypes = [c_char_p, c_int, c_char_p, c_char_p]
-"""int vhome_disconnect( void )"""
-vhome_lib.vhome_disconnect.restype = ctypes.c_int
-vhome_lib.vhome_disconnect.argtypes = []
-"""char* vhome_so_version(void)"""
-vhome_lib.vhome_so_version.restype = POINTER(c_char)
-vhome_lib.vhome_so_version.argtypes = []
-"""char* vhome_so_build_time(void)"""
-vhome_lib.vhome_so_build_time.restype = POINTER(c_char)
-vhome_lib.vhome_so_build_time.argtypes = []
-
-"""void vhome_network_shakehand_task_start(void);"""
-vhome_lib.vhome_network_shakehand_task_start.restype = None
-vhome_lib.vhome_network_shakehand_task_start.argtypes = []
-"""void vhome_network_shakehand_task_stop(void);"""
-vhome_lib.vhome_network_shakehand_task_stop.restype = None
-vhome_lib.vhome_network_shakehand_task_stop.argtypes = []
-"""int vhome_send_bind_code_to_app( char *bindCode );"""
-vhome_lib.vhome_send_bind_code_to_app.restype = ctypes.c_int
-vhome_lib.vhome_send_bind_code_to_app.argtypes = [c_char_p]
-"""int get_local_net_target_port(void);"""
-vhome_lib.get_local_net_target_port.restype = ctypes.c_int
-vhome_lib.get_local_net_target_port.argtypes = []
-
 """void vhome_register_data_callback(void (*cb)(const char* data));"""
 DATA_CALLBACK_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_char_p)
-vhome_lib.vhome_register_data_callback.restype = None
-vhome_lib.vhome_register_data_callback.argtypes = [DATA_CALLBACK_TYPE]
+_vhome_lib = None
+
+
+def _load_vhome_lib():
+    """在子进程内加载原生库；父进程只做 IPC，不直接加载 .so。"""
+    global _vhome_lib
+    if _vhome_lib is not None:
+        return _vhome_lib
+
+    libpath = os.path.dirname(os.path.abspath(__file__)) + "/" + lib_name(
+        "libvhome", LIBVERSION
+    )
+    try:
+        lib = ctypes.CDLL(libpath)
+    except OSError as e:
+        _LOGGER.error(f"Failed to load library: {e}")
+        raise Exception("Failed to load library: {}".format(e))
+
+    """void vhome_init(char *url)"""
+    lib.vhome_init.restype = None
+    lib.vhome_init.argtypes = [c_void_p]
+    """void vhome_deinit(void)"""
+    lib.vhome_deinit.restype = None
+    lib.vhome_deinit.argtypes = []
+    """void vhome_memory_free( void* pData )"""
+    lib.vhome_memory_free.argtypes = [c_void_p]
+    """char* vhome_get_bind_code_by_mac( char* mac )"""
+    lib.vhome_get_bind_code_by_mac.restype = POINTER(c_char)
+    lib.vhome_get_bind_code_by_mac.argtypes = [c_char_p]
+    """char* vhome_bind( char* bcode, char* mac )"""
+    lib.vhome_bind.restype = POINTER(c_char)
+    lib.vhome_bind.argtypes = [c_char_p, c_char_p, c_char_p]
+    """char* vhome_access_host_get( char* dn )"""
+    lib.vhome_access_host_get.restype = POINTER(c_char)
+    lib.vhome_access_host_get.argtypes = [c_char_p]
+    """char* vhome_sub_devices_register( char* bcode,char* dn,char* mac,char* sub_devices )"""
+    lib.vhome_sub_devices_register.restype = POINTER(c_char)
+    lib.vhome_sub_devices_register.argtypes = [c_char_p, c_char_p, c_char_p, c_char_p]
+    """int vhome_data_upload( char* dn,char* data )"""
+    lib.vhome_data_upload.restype = ctypes.c_int
+    lib.vhome_data_upload.argtypes = [c_char_p, c_char_p]
+    """int vhome_connect( char* ip,int port,char*bcode,char* dn )"""
+    lib.vhome_connect.restype = ctypes.c_int
+    lib.vhome_connect.argtypes = [c_char_p, c_int, c_char_p, c_char_p]
+    """int vhome_disconnect( void )"""
+    lib.vhome_disconnect.restype = ctypes.c_int
+    lib.vhome_disconnect.argtypes = []
+    """char* vhome_so_version(void)"""
+    lib.vhome_so_version.restype = POINTER(c_char)
+    lib.vhome_so_version.argtypes = []
+    """char* vhome_so_build_time(void)"""
+    lib.vhome_so_build_time.restype = POINTER(c_char)
+    lib.vhome_so_build_time.argtypes = []
+
+    """void vhome_network_shakehand_task_start(void);"""
+    lib.vhome_network_shakehand_task_start.restype = None
+    lib.vhome_network_shakehand_task_start.argtypes = []
+    """void vhome_network_shakehand_task_stop(void);"""
+    lib.vhome_network_shakehand_task_stop.restype = None
+    lib.vhome_network_shakehand_task_stop.argtypes = []
+    """int vhome_send_bind_code_to_app( char *bindCode );"""
+    lib.vhome_send_bind_code_to_app.restype = ctypes.c_int
+    lib.vhome_send_bind_code_to_app.argtypes = [c_char_p]
+    """int get_local_net_target_port(void);"""
+    lib.get_local_net_target_port.restype = ctypes.c_int
+    lib.get_local_net_target_port.argtypes = []
+
+    """void vhome_register_data_callback(void (*cb)(const char* data));"""
+    lib.vhome_register_data_callback.restype = None
+    lib.vhome_register_data_callback.argtypes = [DATA_CALLBACK_TYPE]
+
+    _vhome_lib = lib
+    return lib
+
+
+def _recv_exact(sock: socket.socket, size: int):
+    chunks = []
+    while size:
+        chunk = sock.recv(size)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        size -= len(chunk)
+    return b"".join(chunks)
+
+
+def _recv_frame(sock: socket.socket):
+    header = _recv_exact(sock, 4)
+    if header is None:
+        return None
+    length = struct.unpack("!I", header)[0]
+    payload = _recv_exact(sock, length)
+    if payload is None:
+        return None
+    return pickle.loads(payload)
+
+
+def _send_frame(sock: socket.socket, obj, lock) -> None:
+    payload = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+    frame = struct.pack("!I", len(payload)) + payload
+    with lock:
+        sock.sendall(frame)
 
 
 class VHome:
@@ -223,6 +268,7 @@ class VHome:
          None
         """
         _LOGGER.info(f"VHome work on {system}+{machine}")
+        self._url = url
         # C->Python 数据队列。用实例属性而非模块级全局，避免多实例/模块重载
         # 时 C 回调与消费线程引用到不同队列
         self._msg_queue = queue.Queue()
@@ -239,16 +285,259 @@ class VHome:
             if callable(on_local_event)
             else self._default_on_local_event_callback
         )
-        vhome_lib.vhome_init(url.encode("utf-8"))
+        self._process = None
+        self._sock = None
+        self._reader_thread = None
+        self._send_lock = threading.Lock()
+        self._worker_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        self._pending = {}
+        self._next_request_id = 1
+        self._stopping = False
+        self._stopping_socks = set()
+        self._ready_event = threading.Event()
+        self._lib_version = ""
+        self._build_time = ""
+        self._local_port = 0
+
         self.start_data_listener()
+        if self._start_worker():
+            if not self._ready_event.wait(timeout=5.0):
+                _LOGGER.warning("vhome worker start timeout")
 
-        # 注册 C->Python 数据回调。self._c_callback 必须保存为实例属性，
-        # 否则 CFUNCTYPE 对象被 GC 后 C 侧会调用已失效的函数指针
-        def _on_c_data_callback(data_ptr):
-            self._msg_queue.put(data_ptr)
+    def _start_worker(self) -> bool:
+        with self._worker_lock:
+            if self._stopping:
+                return False
+            if (
+                self._process is not None
+                and self._sock is not None
+                and self._process.poll() is None
+            ):
+                return True
 
-        self._c_callback = DATA_CALLBACK_TYPE(_on_c_data_callback)
-        vhome_lib.vhome_register_data_callback(self._c_callback)
+            try:
+                parent_sock, child_sock = socket.socketpair()
+            except OSError as e:
+                _LOGGER.error(f"create vhome worker socket failed: {e}")
+                return False
+
+            child_fd = child_sock.fileno()
+            try:
+                process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-u",
+                        os.path.abspath(__file__),
+                        str(child_fd),
+                        self._url,
+                        str(os.getpid()),
+                    ],
+                    pass_fds=(child_fd,),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                )
+            except Exception as e:
+                _LOGGER.error(f"start vhome worker failed: {e}")
+                parent_sock.close()
+                child_sock.close()
+                return False
+
+            child_sock.close()
+            self._process = process
+            self._sock = parent_sock
+            self._ready_event = threading.Event()
+            reader = threading.Thread(
+                target=self._reader_loop,
+                args=(parent_sock, process, self._ready_event),
+                name="vhome-worker-reader",
+                daemon=True,
+            )
+            self._reader_thread = reader
+            reader.start()
+            return True
+
+    def _reader_loop(self, sock: socket.socket, process, ready_event) -> None:
+        try:
+            while True:
+                msg = _recv_frame(sock)
+                if msg is None:
+                    break
+                if not isinstance(msg, dict):
+                    continue
+                msg_type = msg.get("type")
+                if msg_type == "ready":
+                    self._lib_version = msg.get("version", "")
+                    self._build_time = msg.get("build_time", "")
+                    self._local_port = msg.get("local_port", 0)
+                    ready_event.set()
+                elif msg_type == "event":
+                    data = msg.get("data")
+                    if data:
+                        self._msg_queue.put(data)
+                elif msg_type == "response":
+                    request_id = msg.get("id")
+                    with self._pending_lock:
+                        entry = self._pending.pop(request_id, None)
+                    if entry is not None:
+                        event, holder, _ = entry
+                        holder["result"] = msg.get("result")
+                        holder["error"] = msg.get("error")
+                        event.set()
+        except Exception as e:
+            if not self._stopping:
+                _LOGGER.warning(f"vhome worker reader failed: {e}")
+        finally:
+            self._handle_worker_exit(process, sock, ready_event)
+
+    def _handle_worker_exit(self, process, sock: socket.socket, ready_event) -> None:
+        returncode = process.poll()
+        if returncode is None:
+            try:
+                returncode = process.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.terminate()
+                    returncode = process.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        process.kill()
+                    except Exception:
+                        pass
+                    returncode = process.poll()
+            except Exception:
+                returncode = process.poll()
+
+        with self._worker_lock:
+            was_current = self._sock is sock
+            intentional = sock in self._stopping_socks
+            self._stopping_socks.discard(sock)
+            if was_current:
+                self._sock = None
+                if self._process is process:
+                    self._process = None
+
+        ready_event.set()
+        failed = []
+        with self._pending_lock:
+            for request_id, entry in list(self._pending.items()):
+                if entry[2] is sock:
+                    self._pending.pop(request_id, None)
+                    failed.append(entry)
+        for event, holder, _ in failed:
+            holder["error"] = "vhome worker exited"
+            event.set()
+
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+        if self._stopping or intentional:
+            _LOGGER.info(f"vhome worker stopped, returncode={returncode}")
+            return
+        if was_current:
+            _LOGGER.warning(
+                f"vhome worker exited, returncode={returncode}, restarting on next call"
+            )
+            # 模拟一次连接失败状态，让现有重连/节点拉取流程重新拉起 worker。
+            self._msg_queue.put(
+                json.dumps(
+                    {"type": 0, "state": 1, "payload": {"connect_result": -1}}
+                ).encode("utf-8")
+            )
+        else:
+            _LOGGER.info(
+                f"stale vhome worker exited, returncode={returncode}"
+            )
+
+    def _request(self, method: str, *args, start_worker: bool = True):
+        if start_worker:
+            if not self._start_worker():
+                raise RuntimeError("vhome worker unavailable")
+
+        with self._worker_lock:
+            sock = self._sock
+            process = self._process
+            if sock is None or process is None or process.poll() is not None:
+                raise RuntimeError("vhome worker unavailable")
+            request_id = self._next_request_id
+            self._next_request_id += 1
+            event = threading.Event()
+            holder = {"result": None, "error": None}
+            with self._pending_lock:
+                self._pending[request_id] = (event, holder, sock)
+            try:
+                _send_frame(
+                    sock,
+                    {
+                        "type": "request",
+                        "id": request_id,
+                        "method": method,
+                        "args": list(args),
+                    },
+                    self._send_lock,
+                )
+            except Exception as e:
+                with self._pending_lock:
+                    self._pending.pop(request_id, None)
+                raise RuntimeError(f"vhome worker send failed: {e}") from e
+
+        event.wait()
+        if holder["error"] is not None:
+            raise RuntimeError(str(holder["error"]))
+        return holder["result"]
+
+    def _call(self, method: str, default, *args, start_worker: bool = True):
+        try:
+            return self._request(method, *args, start_worker=start_worker)
+        except Exception as e:
+            _LOGGER.warning(f"vhome worker call {method} failed: {e}")
+            return default
+
+    def close(self) -> None:
+        self._stopping = True
+        with self._worker_lock:
+            sock = self._sock
+            process = self._process
+            if sock is not None:
+                self._stopping_socks.add(sock)
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if process is not None:
+            try:
+                process.terminate()
+                process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                    process.wait(timeout=2.0)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        with self._worker_lock:
+            self._sock = None
+            self._process = None
+        with self._pending_lock:
+            pending = list(self._pending.values())
+            self._pending.clear()
+        for event, holder, _ in pending:
+            if holder.get("error") is None:
+                holder["error"] = "vhome worker stopped"
+            event.set()
+
+    def reopen(self) -> bool:
+        """允许集成重载后重新拉起已停止的 worker。"""
+        with self._worker_lock:
+            if self._stopping:
+                self._stopping = False
+        return self._start_worker()
 
     def start_data_listener(self):
         thread = threading.Thread(target=self._data_from_c_to_python)
@@ -285,15 +574,15 @@ class VHome:
      None
     """
 
-    def _default_on_state_callback(state: dict):
+    def _default_on_state_callback(self, state: dict):
         """默认回调处理"""
         _LOGGER.warning(f"[WARN] 未注册的回调被触发，参数: {state}")
 
-    def _default_on_data_received_callback(data: dict):
+    def _default_on_data_received_callback(self, data: dict):
         """默认回调处理"""
         _LOGGER.warning(f"[WARN] 未注册的回调被触发，参数: {data}")
 
-    def _default_on_local_event_callback(state: dict):
+    def _default_on_local_event_callback(self, state: dict):
         """默认回调处理"""
         _LOGGER.warning(f"[WARN] 未注册的回调被触发，参数: {state}")
 
@@ -340,88 +629,34 @@ class VHome:
 
     def _get_bcode(self, mac: str) -> dict:
         """获取绑定码"""
-        result_dict = {}
-        result = vhome_lib.vhome_get_bind_code_by_mac(mac.encode("utf-8"))
-        if result:
-            result_str = ctypes.cast(result, c_char_p).value.decode("utf-8")
-            _LOGGER.info(f"[INFO] 获取绑定码结果 : {result_str}")
-            vhome_lib.vhome_memory_free(result)
-            result_dict = json.loads(result_str)
-        return result_dict
+        return self._call("get_bcode", {}, mac)
 
     def _bind(self, bcode: str, mac: str, en: str) -> dict:
         """设备绑定"""
-        result_dict = {}
-        result = vhome_lib.vhome_bind(
-            bcode.encode("utf-8"), mac.encode("utf-8"), en.encode("utf-8")
-        )
-        if result:
-            result_str = ctypes.cast(result, c_char_p).value.decode("utf-8")
-            _LOGGER.info(f"设备绑定结果 : {result_str}")
-            vhome_lib.vhome_memory_free(result)
-            result_dict = json.loads(result_str)
-        return result_dict
+        return self._call("bind", {}, bcode, mac, en)
 
     def _sub_devices_register(
         self, bcode: str, dn: str, mac: str, sub_devices: list[dict]
     ) -> dict:
-        result_dict = {}
-        try:
-            json_sub_devices = json.dumps(sub_devices)
-            result = vhome_lib.vhome_sub_devices_register(
-                bcode.encode("utf-8"),
-                dn.encode("utf-8"),
-                mac.encode("utf-8"),
-                json_sub_devices.encode("utf-8"),
-            )
-        except Exception as e:
-            _LOGGER.warning( f"json_sub_devices fail <{e}>")
-            return result_dict
-            
-        if result:
-            result_str = ctypes.cast(result, c_char_p).value.decode("utf-8")
-            _LOGGER.info(f"子设备注册结果 : {result_str}")
-            vhome_lib.vhome_memory_free(result)
-            result_dict = json.loads(result_str)
-        else:
-            _LOGGER.warning("Sub_devices_register result is Null")
-        return result_dict
+        return self._call("sub_devices_register", {}, bcode, dn, mac, sub_devices)
 
     def _connect(self, host: str, port: int, dn: str, user_code: str) -> int:
-        result = 0
-        result = vhome_lib.vhome_connect(
-            host.encode("utf-8"), port, user_code.encode("utf-8"), dn.encode("utf-8")
-        )
-        return result
+        return self._call("connect", -1, host, port, dn, user_code)
 
     def _disconnect(self, dn: str) -> int:
-        result = 0
-        result = vhome_lib.vhome_disconnect()
-        return result
+        return self._call("disconnect", 0, dn, start_worker=False)
 
     def _data_upload(self, dn: str, data: list[dict]) -> int:
-        result = 0
-        result = vhome_lib.vhome_data_upload(
-            dn.encode("utf-8"), json.dumps(data).encode("utf-8")
-        )
-        return result
+        return self._call("data_upload", -1, dn, data)
 
     def _network_shakehand_task_start(self):
-        vhome_lib.vhome_network_shakehand_task_start()
+        self._call("network_shakehand_task_start", None)
 
     def _network_shakehand_task_stop(self):
-        vhome_lib.vhome_network_shakehand_task_stop()
+        self._call("network_shakehand_task_stop", None, start_worker=False)
 
     def _send_bind_code_to_app(self, bindCode: dict) -> int:
-        _LOGGER.debug(f"_send_bind_code_to_app:{bindCode}")
-        try:
-            json_bindCode = json.dumps(bindCode)
-            return vhome_lib.vhome_send_bind_code_to_app(
-            json_bindCode.encode("utf-8")
-        )
-        except Exception as e:
-            _LOGGER.warning( f"<json error: {e}>") 
-            return -1
+        return self._call("send_bind_code_to_app", -1, bindCode)
 
 
     async def _run_c(self, func, *args):
@@ -454,23 +689,7 @@ class VHome:
         return await self._run_c(self._bind, bcode, mac, en)
 
     def _access_host_get_sync(self, dn: str) -> dict:
-        '''同步阻塞实现: 供 executor 调用, 不要在事件循环里直接调。
-
-        C 侧 vhome_access_host_get 走 HTTP 请求, 超时 BIND_RECEIVE_TIME_OUT=10s,
-        整个调用期间会阻塞所在线程。指针的获取与释放在同一线程内完成。
-        '''
-        result_dict = {}
-        result = vhome_lib.vhome_access_host_get(dn.encode("utf-8"))
-        if result:
-            try:
-                result_str = ctypes.cast(result, c_char_p).value.decode("utf-8")
-                _LOGGER.info(f"access host get result : {result_str}")
-                result_dict = json.loads(result_str)
-            except Exception as e:
-                _LOGGER.error(f"access host get parse error: {e}")
-            finally:
-                vhome_lib.vhome_memory_free(result)
-        return result_dict
+        return self._call("access_host_get", {}, dn)
 
     async def async_access_host_get(self, dn: str) -> dict:
         '''获取接入点列表
@@ -544,21 +763,24 @@ class VHome:
         return await self._run_c(self._disconnect, dn)
 
     def version(self) -> str:
-        c_type_result = vhome_lib.vhome_so_version()
-        result_str = ""
-        if c_type_result:
-            result_str = ctypes.cast(c_type_result, c_char_p).value.decode("utf-8")
-        return result_str
+        return self._lib_version
 
     def build_time(self) -> str:
-        c_type_result = vhome_lib.vhome_so_build_time()
-        result_str = ""
-        if c_type_result:
-            result_str = ctypes.cast(c_type_result, c_char_p).value.decode("utf-8")
-        return result_str
+        return self._build_time
 
     def get_local_net_target_port(self) -> int:
-        return vhome_lib.get_local_net_target_port()
+        try:
+            result = self._request(
+                "get_local_net_target_port", start_worker=False
+            )
+            self._local_port = result
+            return result
+        except Exception as e:
+            _LOGGER.debug(f"get_local_net_target_port failed: {e}")
+            return self._local_port
+
+    async def async_get_local_net_target_port(self) -> int:
+        return await self._run_c(self.get_local_net_target_port)
 
     async def network_shakehand_task_start(self) -> None:
         _LOGGER.warning("Start network_shakehand ... ")
@@ -571,3 +793,213 @@ class VHome:
         # 共享, 走同一 executor 以保持串行
         _LOGGER.warning("Stop network_shakehand ... ")
         await self._run_c(self._network_shakehand_task_stop)
+
+
+def _worker_version() -> str:
+    result = _vhome_lib.vhome_so_version()
+    if result:
+        return ctypes.cast(result, c_char_p).value.decode("utf-8")
+    return ""
+
+
+def _worker_build_time() -> str:
+    result = _vhome_lib.vhome_so_build_time()
+    if result:
+        return ctypes.cast(result, c_char_p).value.decode("utf-8")
+    return ""
+
+
+def _worker_dispatch(method: str, args: list):
+    lib = _vhome_lib
+    if method == "get_bcode":
+        result_dict = {}
+        result = lib.vhome_get_bind_code_by_mac(args[0].encode("utf-8"))
+        if result:
+            result_str = ctypes.cast(result, c_char_p).value.decode("utf-8")
+            lib.vhome_memory_free(result)
+            result_dict = json.loads(result_str)
+        return result_dict
+
+    if method == "bind":
+        bcode, mac, en = args
+        result_dict = {}
+        result = lib.vhome_bind(
+            bcode.encode("utf-8"), mac.encode("utf-8"), en.encode("utf-8")
+        )
+        if result:
+            result_str = ctypes.cast(result, c_char_p).value.decode("utf-8")
+            lib.vhome_memory_free(result)
+            result_dict = json.loads(result_str)
+        return result_dict
+
+    if method == "sub_devices_register":
+        bcode, dn, mac, sub_devices = args
+        result_dict = {}
+        try:
+            json_sub_devices = json.dumps(sub_devices)
+            result = lib.vhome_sub_devices_register(
+                bcode.encode("utf-8"),
+                dn.encode("utf-8"),
+                mac.encode("utf-8"),
+                json_sub_devices.encode("utf-8"),
+            )
+        except Exception:
+            return result_dict
+        if result:
+            result_str = ctypes.cast(result, c_char_p).value.decode("utf-8")
+            lib.vhome_memory_free(result)
+            result_dict = json.loads(result_str)
+        return result_dict
+
+    if method == "connect":
+        host, port, dn, user_code = args
+        return lib.vhome_connect(
+            host.encode("utf-8"),
+            port,
+            user_code.encode("utf-8"),
+            dn.encode("utf-8"),
+        )
+
+    if method == "disconnect":
+        return lib.vhome_disconnect()
+
+    if method == "data_upload":
+        dn, data = args
+        return lib.vhome_data_upload(
+            dn.encode("utf-8"), json.dumps(data).encode("utf-8")
+        )
+
+    if method == "network_shakehand_task_start":
+        lib.vhome_network_shakehand_task_start()
+        return None
+
+    if method == "network_shakehand_task_stop":
+        lib.vhome_network_shakehand_task_stop()
+        return None
+
+    if method == "send_bind_code_to_app":
+        bindCode = args[0]
+        try:
+            json_bindCode = json.dumps(bindCode)
+        except Exception:
+            return -1
+        return lib.vhome_send_bind_code_to_app(json_bindCode.encode("utf-8"))
+
+    if method == "access_host_get":
+        dn = args[0]
+        result_dict = {}
+        result = lib.vhome_access_host_get(dn.encode("utf-8"))
+        if result:
+            try:
+                result_str = ctypes.cast(result, c_char_p).value.decode("utf-8")
+                result_dict = json.loads(result_str)
+            except Exception:
+                pass
+            finally:
+                lib.vhome_memory_free(result)
+        return result_dict
+
+    if method == "get_local_net_target_port":
+        return lib.get_local_net_target_port()
+
+    raise ValueError(f"unknown native method: {method}")
+
+
+def _set_parent_death_signal(expected_ppid: Optional[int] = None) -> None:
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        ctypes.CDLL(None).prctl(1, signal.SIGKILL)
+    except Exception:
+        pass
+    if expected_ppid is not None and os.getppid() != expected_ppid:
+        raise SystemExit(0)
+
+
+def _worker_main(fd: int, url: str, parent_pid: Optional[int] = None) -> None:
+    _set_parent_death_signal(parent_pid)
+    sock = socket.socket(fileno=fd)
+    send_lock = threading.Lock()
+    event_queue = queue.Queue()
+    stop = object()
+
+    try:
+        _load_vhome_lib()
+
+        def _on_c_data(data):
+            event_queue.put(data)
+
+        callback = DATA_CALLBACK_TYPE(_on_c_data)
+        _vhome_lib.vhome_init(url.encode("utf-8"))
+        _vhome_lib.vhome_register_data_callback(callback)
+
+        def _send_events():
+            while True:
+                data = event_queue.get()
+                if data is stop:
+                    return
+                try:
+                    _send_frame(sock, {"type": "event", "data": data}, send_lock)
+                except Exception:
+                    return
+
+        threading.Thread(target=_send_events, daemon=True).start()
+        _send_frame(
+            sock,
+            {
+                "type": "ready",
+                "version": _worker_version(),
+                "build_time": _worker_build_time(),
+                "local_port": _vhome_lib.get_local_net_target_port(),
+            },
+            send_lock,
+        )
+
+        while True:
+            msg = _recv_frame(sock)
+            if msg is None:
+                break
+            if not isinstance(msg, dict) or msg.get("type") != "request":
+                continue
+            request_id = msg.get("id")
+            try:
+                result = _worker_dispatch(msg.get("method"), msg.get("args") or [])
+                _send_frame(
+                    sock,
+                    {"type": "response", "id": request_id, "result": result},
+                    send_lock,
+                )
+            except Exception as e:
+                try:
+                    _send_frame(
+                        sock,
+                        {
+                            "type": "response",
+                            "id": request_id,
+                            "error": repr(e),
+                        },
+                        send_lock,
+                    )
+                except Exception:
+                    break
+    except Exception:
+        pass
+    finally:
+        try:
+            event_queue.put(stop)
+        except Exception:
+            pass
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 3:
+        raise SystemExit(2)
+    _worker_main(
+        int(sys.argv[1]),
+        sys.argv[2],
+        int(sys.argv[3]) if len(sys.argv) > 3 else None,
+    )
